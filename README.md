@@ -11,6 +11,7 @@ Vellum package. Every folder has a README with details.
 | [`sleepscreen-rotate/`](sleepscreen-rotate/) | Your own pictures as the sleep screen, a random one each time: the images in the library folder "Screensaver". With a passcode, also behind the passcode entry (xovi). | – |
 | [`secondary-pen-toolbar/`](secondary-pen-toolbar/) | The built-in second pen in the notes toolbar, right after the first pen. | xovi |
 | [`eraser-end-uses-eraser-tool/`](eraser-end-uses-eraser-tool/) | The Marker's eraser end erases with the Eraser tool's type and size. | xovi |
+| [`stroke-eraser/`](stroke-eraser/) | A third eraser type, "Stroke eraser": deletes every stroke it touches completely. | xovi |
 | [`kosync-native-reader/`](kosync-native-reader/) | KOReader progress sync in the built-in EPUB reader: sync panel, auto pull on open / push on close. Standalone (no KOReader needed). | xovi |
 
 ## Before you start
@@ -25,7 +26,7 @@ Vellum package. Every folder has a README with details.
 3. For `koreader-library-sync`: KOReader installed (e.g. as an AppLoad app).
 4. For `kosync-native-reader`: after installing, log in to your sync server in the built-in
    reader (open an EPUB > three dots > *Progress sync*).
-5. For `kosync-native-reader` and `sleepscreen-rotate`: **Docker** on your computer (e.g.
+5. For `kosync-native-reader`, `sleepscreen-rotate` and `stroke-eraser`: **Docker** on your computer (e.g.
    Docker Desktop, running). These mods contain a small program (Go, standard library
    only) that `deploy.sh` builds in Docker the first time and after source changes; the
    repository holds only the source.
@@ -44,7 +45,7 @@ Wi-Fi (`root@<device-ip>`):
 
 `deploy.sh` copies the folder over SSH and runs its installer (asks for the SSH password
 once). Alternatively copy a folder to the device yourself and run `sh install.sh` there (for
-`kosync-native-reader` and `sleepscreen-rotate` run its `./build.sh` first).
+`kosync-native-reader`, `sleepscreen-rotate` and `stroke-eraser` run its `./build.sh` first).
 
 ### Everything, in a good order
 
@@ -53,6 +54,7 @@ once). Alternatively copy a folder to the device yourself and run `sh install.sh
 ./deploy.sh sleepscreen-rotate            # restarts the reMarkable UI once
 ./deploy.sh secondary-pen-toolbar         # restarts the UI (if xovi is running)
 ./deploy.sh eraser-end-uses-eraser-tool   # restarts the UI (if xovi is running)
+./deploy.sh stroke-eraser                 # restarts the UI (if xovi is running)
 ./deploy.sh kosync-native-reader          # restarts the UI (if xovi is running)
 ```
 
@@ -68,7 +70,8 @@ once). Alternatively copy a folder to the device yourself and run `sh install.sh
 
 An OS update replaces the system partition. Afterwards:
 
-- **Re-run** `./deploy.sh sleepscreen-rotate` and `./deploy.sh kosync-native-reader`
+- **Re-run** `./deploy.sh sleepscreen-rotate`, `./deploy.sh kosync-native-reader` and
+  `./deploy.sh stroke-eraser`
   (their background services live on the system partition). Your pictures, books and
   settings are kept.
 - The **xovi** patches are written against OS 3.29. xovi itself usually needs updating
@@ -81,7 +84,8 @@ An OS update replaces the system partition. Afterwards:
   xovi patches are then inactive.
 - **Remove a mod**: `./deploy.sh <mod> --uninstall`.
 - **Logs**: `journalctl -u xochitl` (patches: lines with `qmldiff` / `.qml:`),
-  `journalctl -u kosync-bridge`, `journalctl -u sleepscreen-rotate`.
+  `journalctl -u kosync-bridge`, `journalctl -u sleepscreen-rotate`,
+  `journalctl -u stroke-eraser-pen`.
 - xochitl allows only ~4 UI restarts within 10 minutes, after that the device reboots
   itself. The installers reset that counter, but avoid installing many xovi mods in a
   rapid loop by hand.

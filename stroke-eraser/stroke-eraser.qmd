@@ -1,0 +1,433 @@
+; stroke-eraser: a third eraser type, "Stroke eraser", that deletes every stroke it
+; touches completely (instead of erasing only the touched part).
+;
+; xochitl has no stroke eraser, and QML never sees a stroke's points. So:
+; - stroke-eraser-pen (a small service) reads the Marker's input device and writes the
+;   path of each stroke to /tmp/stroke-eraser/last.json.
+; - When a stroke-eraser stroke ends, this patch reads that path, maps it onto the page
+;   (raw digitizer -> view -> scene), asks xochitl which strokes each point of the path
+;   touches (SceneController.getLineBoundingRectsToBeSelected: a precise hit test),
+;   selects exactly those strokes (addSelectionRect) and deletes them
+;   (deleteSelectedItems): one undo step.
+;
+; The stroke eraser is the normal Eraser tool plus a flag on the toolbar
+; (strokeEraserMode, saved in /home/root/.local/share/stroke-eraser/mode), so drawing,
+; eraser size (= hit size) and the eraser end (with eraser-end-uses-eraser-tool) work
+; as usual.
+
+AFFECT /qt/qml/xofm/libs/toolbar/qml/Toolbar.qml
+    TRAVERSE FocusScope
+        LOCATE AFTER ALL
+        INSERT {
+            property bool strokeEraserMode: false
+            readonly property string strokeEraserModeFile: "file:///home/root/.local/share/stroke-eraser/mode"
+            function strokeEraserSetMode(on) {
+                if (strokeEraserMode === on) {
+                    return;
+                }
+                strokeEraserMode = on;
+                const xhr = new XMLHttpRequest();
+                xhr.open("PUT", strokeEraserModeFile);
+                xhr.send(on ? "stroke\n" : "normal\n");
+            }
+            Timer {
+                running: true
+                interval: 0
+                onTriggered: {
+                    const xhr = new XMLHttpRequest();
+                    xhr.onreadystatechange = function() {
+                        if (xhr.readyState === XMLHttpRequest.DONE) {
+                            root.strokeEraserMode = xhr.responseText.trim() === "stroke";
+                        }
+                    };
+                    xhr.open("GET", root.strokeEraserModeFile);
+                    xhr.send();
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT
+
+AFFECT /qt/qml/xofm/libs/toolbar/qml/EraserMenu.qml
+    TRAVERSE PenTool
+        LOCATE AFTER hasWidthOption
+        INSERT {
+            readonly property bool strokeEraserActive: pen.tool == Line.Eraser && !!toolbar.strokeEraserMode
+            readonly property string strokeEraserIcon: "qrc:/ark/icons/scribble"
+        }
+        REPLACE iconSource WITH {
+            iconSource: strokeEraserActive ? strokeEraserIcon : toolModel.iconForTool(pen.tool)
+        }
+        REPLACE foldoutContent WITH {
+    foldoutContent: ColumnLayout {
+        id: content
+        spacing: 0
+
+        ArkControls.FoldoutSectionHeader {
+            objectName: "eraserFoldout"
+            label: root.strokeEraserActive ? qsTr("Stroke eraser")
+                                              : qsTranslate("xofm::libs::toolbar::ToolModel", toolModel.titleForTool(root.pen.tool));
+            antialiasing: root.antialiasing
+            Layout.fillWidth: true
+        }
+
+        FoldoutGrid {
+            id: toolGrid
+            // Make sure we don't shrink in size when the width options
+            // are hidden.
+            // 2 * left padding because right padding is defined based on content width
+            Layout.minimumWidth: columns * ArkTokens.Style.variable.controlsHeight.large + toolGrid.leftPadding * 2
+            columns: 3
+            Repeater {
+                model: toolModel
+                ArkControls.FoldoutItem {
+                    required property string iconPath
+                    required property string displayName
+                    required property int tool
+                    Layout.alignment: Qt.AlignLeft
+                    iconSource: iconPath
+                    selected: root.pen.tool == tool && !(tool == Line.Eraser && root.strokeEraserActive)
+                    antialiasing: root.antialiasing
+                    onPressed: {
+                        root.toolbar.strokeEraserSetMode(false);
+                        root.eraserToolSelected(tool);
+                    }
+                }
+            }
+            // Stroke eraser: the Eraser tool (so drawing, size and the eraser end work as
+            // usual) with the toolbar's strokeEraserMode on.
+            ArkControls.FoldoutItem {
+                objectName: "strokeEraserFoldoutItem"
+                Layout.alignment: Qt.AlignLeft
+                iconSource: root.strokeEraserIcon
+                selected: root.strokeEraserActive
+                antialiasing: root.antialiasing
+                onPressed: {
+                    root.toolbar.strokeEraserSetMode(true);
+                    root.eraserToolSelected(Line.Eraser);
+                }
+            }
+        }
+
+        ArkControls.FoldoutDivider {
+            visible: root.hasWidthOption
+            Layout.fillWidth: true
+        }
+
+        ArkControls.FoldoutSectionHeader {
+            objectName: "thicknessFoldout"
+            visible: root.hasWidthOption
+            label: qsTranslate(thicknessModel.translationContext(), thicknessModel.nameForThickness(root.pen.thickness))
+            antialiasing: root.antialiasing
+            Layout.fillWidth: true
+        }
+
+        FoldoutGrid {
+            id: thicknessGrid
+            visible: root.hasWidthOption
+            columns: 3
+
+            Repeater {
+                model: thicknessModel
+                ArkControls.FoldoutItem {
+                    required property string iconPath
+                    required property string displayName
+                    required property int thickness
+                    iconSource: iconPath
+                    selected: root.pen.thickness == thickness
+                    antialiasing: root.antialiasing
+                    onPressed: root.eraserThicknessSelected(thickness)
+                }
+            }
+        }
+
+        ArkControls.FoldoutItem {
+            objectName: "eraseAllFoldout"
+            iconSource: "qrc:/ark/icons/erase_all"
+            label: qsTr("Erase all strokes")
+            Layout.fillWidth: true
+            topDivider: true
+            onClicked: root.eraseAllSelected()
+        }
+
+    }
+        }
+    END TRAVERSE
+END AFFECT
+
+AFFECT /qml/device/view/documentview/DeviceSceneView.qml
+    TRAVERSE FocusScope
+        LOCATE AFTER keyboardMargin
+        INSERT {
+            // --- stroke-eraser ---
+            property int strokeEraserLastSeq: -1
+            property int strokeEraserRotation: 0
+            readonly property string strokeEraserPathFile: "file:///tmp/stroke-eraser/last.json"
+
+            function strokeEraserErase(stroke) {
+                const strokeRect = stroke.boundingRect;
+                const layer = controller.currentLayer;
+                const readAt = Date.now();
+                let tries = 0;
+                const read = function() {
+                    const xhr = new XMLHttpRequest();
+                    xhr.onreadystatechange = function() {
+                        if (xhr.readyState !== XMLHttpRequest.DONE) {
+                            return;
+                        }
+                        let path = null;
+                        try {
+                            path = JSON.parse(xhr.responseText);
+                        } catch (e) {
+                            path = null;
+                        }
+                        const fresh = path && path.seq !== root.strokeEraserLastSeq
+                                      && Math.abs(path.up_ms - readAt) < 3000 && path.points && path.points.length >= 2;
+                        if (!fresh) {
+                            if (++tries < 10) {
+                                strokeEraserRetry.run(read);
+                            } else {
+                                console.warn("stroke-eraser: no path from stroke-eraser-pen (is the service running?)");
+                            }
+                            return;
+                        }
+                        root.strokeEraserLastSeq = path.seq;
+                        root.strokeEraserApply(path, strokeRect, layer);
+                    };
+                    xhr.open("GET", root.strokeEraserPathFile);
+                    xhr.send();
+                };
+                read();
+            }
+
+            // Raw digitizer point -> scene, for one of the four screen rotations.
+            function strokeEraserMapper(path, rotation) {
+                const w = root.width, h = root.height;
+                const o = tileManager.viewToScene(Qt.point(0, 0));
+                const e = tileManager.viewToScene(Qt.point(w, h));
+                const sx = (e.x - o.x) / w, sy = (e.y - o.y) / h;
+                return function(x, y) {
+                    const u = x / path.max_x, v = y / path.max_y;
+                    let U = u, V = v;
+                    if (rotation === 1) { U = 1 - v; V = u; }
+                    else if (rotation === 2) { U = 1 - u; V = 1 - v; }
+                    else if (rotation === 3) { U = v; V = 1 - u; }
+                    return { x: o.x + U * w * sx, y: o.y + V * h * sy };
+                };
+            }
+
+            function strokeEraserApply(path, strokeRect, layer) {
+                const t0 = Date.now();
+                const raw = path.points;
+                const n = raw.length / 2;
+                let rx0 = 1e9, ry0 = 1e9, rx1 = -1e9, ry1 = -1e9;
+                for (let i = 0; i < n; i++) {
+                    rx0 = Math.min(rx0, raw[2 * i]); rx1 = Math.max(rx1, raw[2 * i]);
+                    ry0 = Math.min(ry0, raw[2 * i + 1]); ry1 = Math.max(ry1, raw[2 * i + 1]);
+                }
+                // Pick the rotation whose mapped path matches the eraser stroke xochitl drew.
+                const cx = strokeRect.x + strokeRect.width / 2, cy = strokeRect.y + strokeRect.height / 2;
+                let best = -1, bestErr = 1e9;
+                for (let k = 0; k < 4; k++) {
+                    const rot = (root.strokeEraserRotation + k) % 4;
+                    const m = strokeEraserMapper(path, rot);
+                    const a = m(rx0, ry0), b = m(rx1, ry1);
+                    // xochitl pads an eraser stroke's bounding rect by the same (large)
+                    // margin on all sides: compare centres and that the padding is even.
+                    const padX = strokeRect.width - Math.abs(b.x - a.x);
+                    const padY = strokeRect.height - Math.abs(b.y - a.y);
+                    const err = Math.abs((a.x + b.x) / 2 - cx) + Math.abs((a.y + b.y) / 2 - cy)
+                              + Math.abs(padX - padY) * 0.5;
+                    if (err < bestErr) { bestErr = err; best = rot; }
+                }
+                const tolerance = 30 + 0.05 * (strokeRect.width + strokeRect.height);
+                if (bestErr > tolerance) {
+                    console.warn("stroke-eraser: path doesn't match the eraser stroke, err=" + bestErr.toFixed(1));
+                    return;
+                }
+                root.strokeEraserRotation = best;
+                const map = strokeEraserMapper(path, best);
+
+                // Hit size from the eraser size (pixels on screen -> scene units).
+                const thickness = documentViewTools.eraserPen ? documentViewTools.eraserPen.thickness : 2;
+                const pxToScene = Math.abs(tileManager.viewToScene(Qt.point(100, 0)).x - tileManager.viewToScene(Qt.point(0, 0)).x) / 100;
+                const r = Math.max(2, (4 + 6 * Math.max(1, thickness)) * pxToScene);
+
+                // Points along the path, at most r apart.
+                const samples = [];
+                let prev = null;
+                for (let i = 0; i < n; i++) {
+                    const p = map(raw[2 * i], raw[2 * i + 1]);
+                    if (prev) {
+                        const d = Math.hypot(p.x - prev.x, p.y - prev.y);
+                        const steps = Math.floor(d / r);
+                        for (let s = 1; s <= steps; s++) {
+                            samples.push({ x: prev.x + (p.x - prev.x) * s / (steps + 1), y: prev.y + (p.y - prev.y) * s / (steps + 1) });
+                        }
+                    }
+                    samples.push(p);
+                    prev = p;
+                }
+                const rects = samples.map(p => Qt.rect(Math.floor(p.x - r), Math.floor(p.y - r), Math.ceil(2 * r), Math.ceil(2 * r)));
+                strokeEraserRound(rects, layer, 0, t0, bestErr);
+            }
+
+            // One round: select the touched strokes and delete them (one undo step). A hit
+            // rect is only used if all strokes it touches are new (ToggleSelection would
+            // otherwise deselect strokes already selected); strokes only reachable through
+            // mixed rects are deleted in a further round.
+            function strokeEraserRound(rects, layer, round, t0, err) {
+                if (!controller || controller.currentLayer !== layer) {
+                    return;
+                }
+                // 1. All hit tests first: once something is selected, the hit test also
+                //    reports the selected strokes. A stroke is identified by its bounding rect.
+                const seen = {};
+                const hitRects = [];   // { rect, keys }
+                for (let i = 0; i < rects.length; i++) {
+                    const hits = controller.getLineBoundingRectsToBeSelected(rects[i]);
+                    if (!hits || hits.length === 0) {
+                        continue;
+                    }
+                    const keys = [];
+                    for (let j = 0; j < hits.length; j++) {
+                        const key = hits[j].x + "," + hits[j].y + "," + hits[j].width + "," + hits[j].height;
+                        keys.push(key);
+                        seen[key] = true;
+                    }
+                    hitRects.push({ rect: rects[i], keys: keys });
+                }
+                // 2. Choose rects that only touch strokes not chosen yet (rects touching a
+                //    single stroke first, so few strokes end up only in mixed rects).
+                hitRects.sort((a, b) => a.keys.length - b.keys.length);
+                const covered = {};
+                const chosen = [];
+                let selected = 0;
+                for (let i = 0; i < hitRects.length; i++) {
+                    const keys = hitRects[i].keys;
+                    if (keys.some(k => covered[k])) {
+                        continue;
+                    }
+                    chosen.push(hitRects[i].rect);
+                    keys.forEach(k => covered[k] = true);
+                    selected += keys.length;
+                }
+                // 3. Select them all, delete once.
+                for (let i = 0; i < chosen.length; i++) {
+                    controller.addSelectionRect(chosen[i], i === 0 ? SceneController.InitalSelection : SceneController.ToggleSelection);
+                }
+                const remaining = Object.keys(seen).filter(k => !covered[k]).length;
+                console.log("stroke-eraser: round " + round + ": " + rects.length + " hit tests, deleting " + selected
+                            + " stroke(s), " + remaining + " left, " + (Date.now() - t0) + " ms, map err " + err.toFixed(1));
+                if (selected > 0) {
+                    controller.deleteSelectedItems(layer);
+                }
+                if (remaining > 0 && round < 3) {
+                    strokeEraserRetry.run(() => root.strokeEraserRound(rects, layer, round + 1, t0, err));
+                }
+            }
+
+            Timer {
+                id: strokeEraserRetry
+                interval: 40
+                property var callback: null
+                function run(fn) {
+                    callback = fn;
+                    restart();
+                }
+                onTriggered: {
+                    const fn = callback;
+                    callback = null;
+                    if (fn) {
+                        fn();
+                    }
+                }
+            }
+            // --- end stroke-eraser ---
+        }
+    END TRAVERSE
+    TRAVERSE FocusScope > ScenePenInputHandler#strokeHandler
+        REPLACE onStrokeCompleted WITH {
+        onStrokeCompleted: (stroke) => {
+            completedStroke();
+            endPdfTextSelection();
+
+            if (stroke.isHighlighter) {
+                const snapMode = documentViewTools.activePen.snapHighlighterToText ? SceneController.SnapEnabled
+                                                                                   : SceneController.SnapDisabled
+                controller.highlightWithLine(stroke, snapMode);
+            } else if (stroke.isEraserTool) {
+                if (stroke.tool == Line.Eraser && root.toolbar && root.toolbar.strokeEraserMode) {
+                    root.strokeEraserErase(stroke);
+                } else {
+                    controller.eraseWithLine(stroke);
+                }
+            } else if (stroke.isSelectionTool) {
+                if (stroke.pointCount === 0) {
+                    endItemSelection();
+                    return;
+                }
+                // Make sure that textMode is not lingering around
+                if (root.textMode && !Qt.inputMethod.visible) {
+                    root.exitTextMode();
+                }
+                const bounds = stroke.boundingRect;
+                const isShort = Math.max(bounds.width, bounds.height) < 0.35 * DeviceScreenInfo.pixelsPerCm;
+                if (isShort) {
+                    // First lets check if an image is at the cursor
+                    const tapPoint = Qt.point(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+                    if (trySelectImageAtPoint(tapPoint)) {
+                        return;
+                    }
+                }
+
+                if (root.selectionToolMode === ToolbarModel.SelectionToolMode.Snippet) {
+                     // Clear pen handler state after snippet operation completes
+                    strokeHandler.setSelectionActive(false);
+                    // Require at least 1 cm of drawn stroke length in view/screen space.
+                    const lineLength = stroke.lineLength() * (tileManager ? tileManager.scale : 1);
+                    const snippetCaptureTooShort = lineLength < 1.0 * DeviceScreenInfo.pixelsPerCm;
+                    if (snippetCaptureTooShort) {
+                        // Invalid snippet region: mark dirty, and repaint
+                        viewport.markDirty(sceneToView(stroke.boundingRect));
+                        viewport.requestRepaintDirty();
+                        return;
+                    }
+                    root.snippetCaptureFeedbackRect = stroke.boundingRect;
+                    const cutPosition = Qt.point(
+                        stroke.boundingRect.x + stroke.boundingRect.width / 2,
+                        stroke.boundingRect.y + stroke.boundingRect.height / 2);
+                    const offset = viewToScene(Qt.point(16, 16));
+                    const origin = viewToScene(Qt.point(0, 0));
+                    root.snippetPastePosition = Qt.point(cutPosition.x + (offset.x - origin.x),
+                                                        cutPosition.y + (offset.y - origin.y));
+                    root.isCreatingSnippet = true;
+                    controller.createImageSnippetFromStroke(stroke, root.defaultScale);
+                    viewportUpdateTimer.markDirtyAndRestart(sceneToView(stroke.boundingRect));
+                    return;
+                }
+                // If not a tap lets treat it as a line selection
+                const textMode = root.textMode ? SceneController.AcceptTapGesture : SceneController.IgnoreTapGesture;
+                controller.selectWithLine(stroke, textMode);
+            } else {
+                controller.addDrawingLine(stroke);
+            }
+
+            const behavior = viewBehavior ? viewBehavior.queryAddStrokeMode(stroke) : {};
+            if (behavior.addToTiles) {
+                sceneView.tileManager.renderLineToTiles(stroke);
+            }
+            if (behavior.delayedRefresh) {
+                if (screenDriver.globalMode == Epaper.ScreenModeItem.Animation) {
+                    // in animation mode, we don't want to trigger flashes
+                    sceneView.viewport.markDirty(sceneToView(stroke.boundingRect));
+                } else {
+                    viewportUpdateTimer.markDirtyAndRestart(sceneToView(stroke.boundingRect));
+                }
+            } else if (behavior.markViewportDirty) {
+                sceneView.viewport.markDirty(sceneToView(stroke.boundingRect));
+            }
+        }
+        }
+    END TRAVERSE
+END AFFECT

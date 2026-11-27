@@ -4,7 +4,7 @@
 #   ./deploy.sh <mod> [host]              install   (host default: root@10.11.99.1 = USB)
 #   ./deploy.sh <mod> [host] --uninstall  uninstall
 #
-# Mods that contain a program (kosync-native-reader, sleepscreen-rotate) are built
+# Mods that contain a program (kosync-native-reader, sleepscreen-rotate, stroke-eraser) are built
 # first if needed: this needs Docker on this computer.
 #
 # The SSH password is shown on the device under

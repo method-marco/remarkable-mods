@@ -4,3 +4,5 @@ sleepscreen-rotate/sleepscreen-library-darwin
 sleepscreen-rotate/library/*.bin
 kosync-native-reader/kosync-bridge
 sleepscreen-rotate/sleepscreen-library
+stroke-eraser/stroke-eraser-pen
+stroke-eraser/pen/*.bin
